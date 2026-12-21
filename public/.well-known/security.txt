@@ -1,0 +1,4 @@
+Contact: mailto:corebeautymaia@gmail.com
+Expires: 2027-12-31T23:59:59Z
+Preferred-Languages: pt, en
+Canonical: https://corebeauty.pt/.well-known/security.txt

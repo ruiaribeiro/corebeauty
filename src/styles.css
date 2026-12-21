@@ -1,0 +1,49 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-playfair: "Playfair Display", Georgia, serif;
+  --color-sage: #b7c4b0;
+  --color-deep: #3b4834;
+  --color-deep-dark: #2c3726;
+  --color-sand: #d5c4b1;
+  --color-pearl: #faf9f7;
+  --color-gold: #c8a261;
+  --color-charcoal: #2a2a2a;
+}
+
+@layer base {
+  body {
+    @apply bg-pearl text-charcoal font-sans antialiased;
+  }
+  h1, h2, h3, h4 {
+    @apply font-playfair;
+  }
+  button:not(:disabled), a[href], select, input[type="checkbox"] {
+    @apply cursor-pointer;
+  }
+}
+
+@layer components {
+  .container {
+    width: 100%;
+    margin-inline: auto;
+    padding-inline: 1.5rem;
+    max-width: 1280px;
+  }
+  @media (min-width: 1024px) {
+    .container { padding-inline: 3rem; }
+  }
+  .btn {
+    @apply inline-flex items-center justify-center gap-2 rounded-full font-semibold tracking-wide transition-all duration-300 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed;
+  }
+  .btn-primary { @apply inline-flex items-center justify-center gap-2 rounded-full font-semibold tracking-wide transition-all duration-300 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed bg-deep hover:bg-deep-dark text-white shadow-md hover:shadow-lg; }
+  .btn-outline { @apply inline-flex items-center justify-center gap-2 rounded-full font-semibold tracking-wide transition-all duration-300 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed border-2 border-deep text-deep hover:bg-deep/10; }
+  .btn-gold { @apply inline-flex items-center justify-center gap-2 rounded-full font-semibold tracking-wide transition-all duration-300 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed bg-gold hover:bg-[#b38f50] text-charcoal shadow-xl; }
+  .field {
+    @apply w-full px-4 py-3 rounded-xl bg-pearl border-2 border-sage/40 focus:border-deep focus:ring-1 focus:ring-deep outline-none transition-all text-sm;
+  }
+  .label { @apply text-xs font-bold text-deep uppercase; }
+  .eyebrow { @apply text-gold text-xs font-bold tracking-widest uppercase; }
+  .card { @apply bg-white border-2 border-sage/30 rounded-2xl shadow-sm; }
+}
