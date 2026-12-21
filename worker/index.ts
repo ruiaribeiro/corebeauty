@@ -34,8 +34,14 @@ const SESSION_COOKIE = "cb_session";
 const SESSION_HOURS = 12;
 const INVITE_DAYS = 7;
 const PBKDF2_ITER = 100_000;
+// Bloqueios: por email (5 falhas em 15 min → 15 min; 10 falhas em 24 h → bloqueado até um administrador desbloquear ou passarem 24 h)
+// e por IP (20 em 15 min; 50 em 24 h), para travar ataques a vários emails a partir do mesmo sítio.
 const MAX_FAILS = 5;
 const FAIL_WINDOW_MIN = 15;
+const MAX_FAILS_DAY = 10;
+const IP_FAILS = 20;
+const IP_FAILS_DAY = 50;
+const COMMON_PASSWORDS = ["1234567890", "0123456789", "password123", "password1234", "qwertyuiop", "corebeauty", "corebeauty1", "corebeauty123", "maia123456", "estetica123", "123456789a", "abcdefghij", "iloveyou12", "passwordpassword", "admin12345", "administrador"];
 
 const enc = new TextEncoder();
 const toHex = (b: ArrayBuffer | Uint8Array) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
@@ -63,9 +69,15 @@ async function verifyPassword(password: string, stored: string | null) {
   const got = await pbkdf2(password, fromHex(salt), Number(iter));
   return !!stored && timingSafeEqual(got, fromHex(hash));
 }
-function checkPasswordStrength(pw: unknown): string {
+function checkPasswordStrength(pw: unknown, email = ""): string {
   if (typeof pw !== "string" || pw.length < 10) throw new Error("A password tem de ter pelo menos 10 caracteres");
   if (pw.length > 200) throw new Error("Password demasiado longa");
+  const low = pw.toLowerCase();
+  const local = email.split("@")[0].toLowerCase();
+  if (new Set(low).size < 5) throw new Error("A password é demasiado repetitiva. Use uma combinação mais variada.");
+  if (local.length >= 4 && low.includes(local)) throw new Error("A password não pode conter o seu email");
+  if (COMMON_PASSWORDS.some((c) => low.includes(c))) throw new Error("Essa password é demasiado comum. Escolha outra.");
+  if (!/[a-zA-Z]/.test(pw) || !/[0-9\W_]/.test(pw)) throw new Error("A password tem de ter letras e pelo menos um número ou símbolo");
   return pw;
 }
 
@@ -95,10 +107,33 @@ async function currentUser(req: Request, env: Env): Promise<AdminUser | null> {
   return row ? { email: row.email, role: row.role === "admin" ? "admin" : "editor" } : null;
 }
 
-async function tooManyFails(env: Env, key: string, max = MAX_FAILS) {
-  const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM login_failures WHERE key = ? AND at > datetime('now',?)")
-    .bind(key, `-${FAIL_WINDOW_MIN} minutes`).first<{ n: number }>();
-  return (r?.n || 0) >= max;
+async function failCounts(env: Env, key: string) {
+  const r = await env.DB.prepare(
+    "SELECT SUM(at > datetime('now',?)) AS recent, COUNT(*) AS day FROM login_failures WHERE key = ? AND at > datetime('now','-1 day')",
+  ).bind(`-${FAIL_WINDOW_MIN} minutes`, key).first<{ recent: number | null; day: number }>();
+  return { recent: r?.recent || 0, day: r?.day || 0 };
+}
+async function lockMessage(env: Env, email: string, ip: string): Promise<string | null> {
+  const [e, i] = await Promise.all([failCounts(env, `e:${email}`), failCounts(env, `i:${ip}`)]);
+  if (e.day >= MAX_FAILS_DAY || i.day >= IP_FAILS_DAY)
+    return "Acesso bloqueado por excesso de tentativas falhadas. Peça a um administrador para desbloquear, ou tente amanhã.";
+  if (e.recent >= MAX_FAILS || i.recent >= IP_FAILS)
+    return `Demasiadas tentativas falhadas. Tente novamente daqui a ${FAIL_WINDOW_MIN} minutos.`;
+  return null;
+}
+async function recordFailure(env: Env, keys: string[]) {
+  await env.DB.batch([
+    ...keys.map((k) => env.DB.prepare("INSERT INTO login_failures (key) VALUES (?)").bind(k)),
+    env.DB.prepare("DELETE FROM login_failures WHERE at < datetime('now','-1 day')"),
+  ]);
+}
+async function logAccess(env: Env, email: string, ip: string, event: string, req: Request) {
+  const ua = (req.headers.get("User-Agent") || "").slice(0, 200);
+  const country = (req as Request & { cf?: { country?: string } }).cf?.country || null;
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO access_log (email, ip, country, event, userAgent) VALUES (?,?,?,?,?)").bind(email.slice(0, 254), ip, country, event, ua),
+    env.DB.prepare("DELETE FROM access_log WHERE at < datetime('now','-90 days')"),
+  ]);
 }
 
 async function authApi(req: Request, env: Env, path: string): Promise<Response | null> {
@@ -111,18 +146,20 @@ async function authApi(req: Request, env: Env, path: string): Promise<Response |
     const email = String(b.email || "").trim().toLowerCase().slice(0, 254);
     const password = String(b.password || "").slice(0, 200);
     const keyE = `e:${email}`, keyI = `i:${ip}`;
-    if ((await tooManyFails(env, keyE)) || (await tooManyFails(env, keyI, MAX_FAILS * 4)))
-      return fail(`Demasiadas tentativas falhadas. Tente novamente daqui a ${FAIL_WINDOW_MIN} minutos.`, 429);
+    const locked = await lockMessage(env, email, ip);
+    if (locked) {
+      await logAccess(env, email, ip, "bloqueado", req);
+      return fail(locked, 429);
+    }
     const u = await env.DB.prepare("SELECT email, passwordHash FROM admin_users WHERE email = ?").bind(email).first<{ email: string; passwordHash: string | null }>();
     if (!(await verifyPassword(password, u?.passwordHash ?? null))) {
-      await env.DB.batch([
-        env.DB.prepare("INSERT INTO login_failures (key) VALUES (?)").bind(keyE),
-        env.DB.prepare("INSERT INTO login_failures (key) VALUES (?)").bind(keyI),
-        env.DB.prepare("DELETE FROM login_failures WHERE at < datetime('now','-1 day')"),
-      ]);
-      return fail("Email ou password incorretos", 401);
+      await recordFailure(env, [keyE, keyI]);
+      await logAccess(env, email, ip, u ? "password errada" : "email desconhecido", req);
+      const after = await lockMessage(env, email, ip);
+      return fail(after || "Email ou password incorretos", after ? 429 : 401);
     }
     await env.DB.prepare("DELETE FROM login_failures WHERE key = ?").bind(keyE).run();
+    await logAccess(env, u!.email, ip, "entrou", req);
     const token = await createSession(env, u!.email);
     return json({ ok: true }, 200, { "Set-Cookie": cookieHeader(token, SESSION_HOURS * 3600) });
   }
@@ -134,23 +171,30 @@ async function authApi(req: Request, env: Env, path: string): Promise<Response |
   }
 
   if (path === "/api/auth/invite" && m === "GET") {
+    if ((await failCounts(env, `i:${ip}`)).recent >= IP_FAILS) return fail("Demasiadas tentativas. Tente mais tarde.", 429);
     const t = new URL(req.url).searchParams.get("t") || "";
-    if (!/^[a-f0-9]{64}$/.test(t)) return fail("Link inválido", 400);
-    const u = await env.DB.prepare("SELECT email FROM admin_users WHERE inviteTokenHash = ? AND inviteExpiresAt > datetime('now')").bind(await sha256(t)).first<{ email: string }>();
+    const u = /^[a-f0-9]{64}$/.test(t)
+      ? await env.DB.prepare("SELECT email FROM admin_users WHERE inviteTokenHash = ? AND inviteExpiresAt > datetime('now')").bind(await sha256(t)).first<{ email: string }>()
+      : null;
+    if (!u) await recordFailure(env, [`i:${ip}`]);
     return u ? json({ email: u.email }) : fail("Este link expirou ou já foi usado. Peça um novo a um administrador.", 410);
   }
 
   if (path === "/api/auth/invite" && m === "POST") {
     const b = await readJson(req);
+    if ((await failCounts(env, `i:${ip}`)).recent >= IP_FAILS) return fail("Demasiadas tentativas. Tente mais tarde.", 429);
     const t = String(b.token || "");
-    if (!/^[a-f0-9]{64}$/.test(t)) return fail("Link inválido", 400);
-    const pw = checkPasswordStrength(b.password);
-    const u = await env.DB.prepare("SELECT email FROM admin_users WHERE inviteTokenHash = ? AND inviteExpiresAt > datetime('now')").bind(await sha256(t)).first<{ email: string }>();
-    if (!u) return fail("Este link expirou ou já foi usado. Peça um novo a um administrador.", 410);
+    const u = /^[a-f0-9]{64}$/.test(t)
+      ? await env.DB.prepare("SELECT email FROM admin_users WHERE inviteTokenHash = ? AND inviteExpiresAt > datetime('now')").bind(await sha256(t)).first<{ email: string }>()
+      : null;
+    if (!u) { await recordFailure(env, [`i:${ip}`]); return fail("Este link expirou ou já foi usado. Peça um novo a um administrador.", 410); }
+    const pw = checkPasswordStrength(b.password, u.email);
     await env.DB.batch([
       env.DB.prepare("UPDATE admin_users SET passwordHash = ?, inviteTokenHash = NULL, inviteExpiresAt = NULL WHERE email = ?").bind(await hashPassword(pw), u.email),
       env.DB.prepare("DELETE FROM admin_sessions WHERE email = ?").bind(u.email),
     ]);
+    await env.DB.prepare("DELETE FROM login_failures WHERE key = ?").bind(`e:${u.email}`).run();
+    await logAccess(env, u.email, ip, "definiu password", req);
     const token = await createSession(env, u.email);
     return json({ ok: true }, 200, { "Set-Cookie": cookieHeader(token, SESSION_HOURS * 3600) });
   }
@@ -209,8 +253,17 @@ async function usersApi(req: Request, env: Env, path: string, user: AdminUser): 
   if (!path.startsWith("/api/admin/users")) return null;
   if (user.role !== "admin") return fail("Só administradores podem gerir utilizadores", 403);
   const m = req.method;
-  if (path === "/api/admin/users" && m === "GET")
-    return json((await env.DB.prepare("SELECT email,role,createdAt,createdBy, passwordHash IS NOT NULL AS active, inviteExpiresAt FROM admin_users ORDER BY role, email").all()).results);
+  if (path === "/api/admin/users" && m === "GET") {
+    return json((await env.DB.prepare(
+      `SELECT u.email,u.role,u.createdAt,u.createdBy, u.passwordHash IS NOT NULL AS active, u.inviteExpiresAt,
+        (SELECT COUNT(*) FROM login_failures f WHERE f.key = 'e:' || u.email AND f.at > datetime('now','-${FAIL_WINDOW_MIN} minutes')) >= ${MAX_FAILS}
+        OR (SELECT COUNT(*) FROM login_failures f WHERE f.key = 'e:' || u.email AND f.at > datetime('now','-1 day')) >= ${MAX_FAILS_DAY} AS locked,
+        (SELECT MAX(at) FROM access_log a WHERE a.email = u.email AND a.event = 'entrou') AS lastLogin
+       FROM admin_users u ORDER BY u.role, u.email`).all()).results);
+  }
+  if (path === "/api/admin/users/log" && m === "GET") {
+    return json((await env.DB.prepare("SELECT at,email,ip,country,event FROM access_log ORDER BY at DESC LIMIT 100").all()).results);
+  }
   if (path === "/api/admin/users" && m === "POST") {
     const b = await readJson(req);
     const email = String(b.email || "").trim().toLowerCase();
@@ -222,6 +275,12 @@ async function usersApi(req: Request, env: Env, path: string, user: AdminUser): 
     await env.DB.prepare("INSERT INTO admin_users (email,role,createdBy,inviteTokenHash,inviteExpiresAt) VALUES (?,?,?,?,datetime('now',?))")
       .bind(email, role, user.email, await sha256(t), `+${INVITE_DAYS} days`).run();
     return json({ ok: true, inviteUrl: `${new URL(req.url).origin}/admin/convite?t=${t}` }, 201);
+  }
+  const unl = path.match(/^\/api\/admin\/users\/(.+)\/unlock$/);
+  if (unl && m === "POST") {
+    const email = decodeURIComponent(unl[1]).toLowerCase();
+    await env.DB.prepare("DELETE FROM login_failures WHERE key = ?").bind(`e:${email}`).run();
+    return json({ ok: true });
   }
   const inv = path.match(/^\/api\/admin\/users\/(.+)\/invite$/);
   if (inv && m === "POST") {
@@ -255,9 +314,16 @@ async function adminApi(req: Request, env: Env, path: string, user: AdminUser): 
   if (path === "/api/admin/me") return json(user);
   if (path === "/api/admin/password" && m === "POST") {
     const b = await readJson(req);
+    const ip = req.headers.get("CF-Connecting-IP") || "?";
+    const locked = await lockMessage(env, user.email, ip);
+    if (locked) return fail(locked, 429);
     const row = await env.DB.prepare("SELECT passwordHash FROM admin_users WHERE email=?").bind(user.email).first<{ passwordHash: string }>();
-    if (!(await verifyPassword(String(b.current || ""), row?.passwordHash ?? null))) return fail("A password atual está incorreta", 403);
-    const pw = checkPasswordStrength(b.password);
+    if (!(await verifyPassword(String(b.current || ""), row?.passwordHash ?? null))) {
+      await recordFailure(env, [`e:${user.email}`, `i:${ip}`]);
+      return fail("A password atual está incorreta", 403);
+    }
+    const pw = checkPasswordStrength(b.password, user.email);
+    await logAccess(env, user.email, ip, "alterou password", req);
     const token = readCookie(req, SESSION_COOKIE)!;
     await env.DB.batch([
       env.DB.prepare("UPDATE admin_users SET passwordHash=? WHERE email=?").bind(await hashPassword(pw), user.email),

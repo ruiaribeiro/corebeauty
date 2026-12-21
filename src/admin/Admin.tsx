@@ -335,7 +335,8 @@ function SettingsPage({ notify }: { notify: (m: string) => void }) {
 
 /* ───────────── Utilizadores ───────────── */
 
-type AdminUserRow = { email: string; role: "admin" | "editor"; createdAt: string; createdBy: string | null; active: number; inviteExpiresAt: string | null };
+type AdminUserRow = { email: string; role: "admin" | "editor"; createdAt: string; createdBy: string | null; active: number; inviteExpiresAt: string | null; locked: number; lastLogin: string | null };
+type LogRow = { at: string; email: string; ip: string; country: string | null; event: string };
 
 function Users({ me, notify }: { me: Me; notify: (m: string) => void }) {
   const [rows, setRows] = useState<AdminUserRow[] | null>(null);
@@ -343,7 +344,11 @@ function Users({ me, notify }: { me: Me; notify: (m: string) => void }) {
   const [role, setRole] = useState<"admin" | "editor">("editor");
   const [err, setErr] = useState("");
   const [invite, setInvite] = useState<{ email: string; url: string } | null>(null);
-  const load = () => api<AdminUserRow[]>("/api/admin/users").then(setRows).catch((e) => setErr(e.message));
+  const [log, setLog] = useState<LogRow[] | null>(null);
+  const load = () => {
+    api<AdminUserRow[]>("/api/admin/users").then(setRows).catch((e) => setErr(e.message));
+    api<LogRow[]>("/api/admin/users/log").then(setLog).catch(() => {});
+  };
   useEffect(() => { load(); }, []);
 
   const add = async (e: Event) => {
@@ -360,6 +365,10 @@ function Users({ me, notify }: { me: Me; notify: (m: string) => void }) {
   };
   const newLink = async (u: AdminUserRow) => {
     try { const r = await api<{ inviteUrl: string }>(`/api/admin/users/${encodeURIComponent(u.email)}/invite`, { method: "POST" }); setInvite({ email: u.email, url: r.inviteUrl }); load(); }
+    catch (x) { setErr((x as Error).message); }
+  };
+  const unlock = async (u: AdminUserRow) => {
+    try { await api(`/api/admin/users/${encodeURIComponent(u.email)}/unlock`, { method: "POST" }); notify("Utilizador desbloqueado"); load(); }
     catch (x) { setErr((x as Error).message); }
   };
   const remove = async (u: AdminUserRow) => {
@@ -399,16 +408,43 @@ function Users({ me, notify }: { me: Me; notify: (m: string) => void }) {
                   <td class="p-3">{u.email === me.email ? (u.role === "admin" ? "Administrador" : "Editor") : (
                     <select class="field py-1" value={u.role} onChange={(e) => changeRole(u, (e.target as HTMLSelectElement).value as "admin" | "editor")}><option value="editor">Editor</option><option value="admin">Administrador</option></select>
                   )}</td>
-                  <td class="p-3 hidden sm:table-cell text-charcoal/60">{u.active ? "Ativo" : u.inviteExpiresAt ? "Convite pendente" : "Sem password"}</td>
-                  <td class="p-3 text-right whitespace-nowrap space-x-3">{u.email !== me.email && <><button class="underline" onClick={() => newLink(u)}>Novo link</button><button class="text-red-700 underline" onClick={() => remove(u)}>Remover</button></>}</td>
+                  <td class="p-3 hidden sm:table-cell text-charcoal/60">{u.locked ? <span class="text-red-700 font-semibold">Bloqueado</span> : u.active ? "Ativo" : u.inviteExpiresAt ? "Convite pendente" : "Sem password"}
+                    {u.lastLogin && <span class="block text-xs">Última entrada: {fmtDateTime(u.lastLogin)}</span>}</td>
+                  <td class="p-3 text-right whitespace-nowrap space-x-3">{!!u.locked && <button class="underline text-deep font-semibold" onClick={() => unlock(u)}>Desbloquear</button>}{u.email !== me.email && <><button class="underline" onClick={() => newLink(u)}>Novo link</button><button class="text-red-700 underline" onClick={() => remove(u)}>Remover</button></>}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
+      <div class="space-y-2">
+        <h3 class="font-playfair text-xl text-deep">Histórico de acessos</h3>
+        <p class="text-sm text-charcoal/70">Últimas 100 tentativas de entrada (guardadas 90 dias). Depois de 5 passwords erradas, o email fica bloqueado 15 minutos; depois de 10 no mesmo dia, fica bloqueado até um administrador desbloquear.</p>
+        {!log ? <p class="text-sm">A carregar…</p> : log.length === 0 ? <p class="text-sm text-charcoal/60">Ainda sem registos.</p> : (
+          <div class="card p-0 overflow-x-auto max-h-96">
+            <table class="w-full text-xs">
+              <thead class="bg-sage/15 text-left sticky top-0"><tr><th class="p-2">Data</th><th class="p-2">Email</th><th class="p-2">Resultado</th><th class="p-2">IP</th></tr></thead>
+              <tbody>
+                {log.map((l, i) => (
+                  <tr key={i} class="border-t border-sand/30">
+                    <td class="p-2 whitespace-nowrap">{fmtDateTime(l.at)}</td>
+                    <td class="p-2">{l.email}</td>
+                    <td class={`p-2 ${l.event === "entrou" || l.event.includes("password") && !l.event.includes("errada") ? "" : "text-red-700"}`}>{l.event}</td>
+                    <td class="p-2 text-charcoal/60">{l.ip}{l.country ? ` (${l.country})` : ""}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
     </div>
   );
+}
+
+function fmtDateTime(utc: string) {
+  const d = new Date(utc.replace(" ", "T") + "Z");
+  return d.toLocaleString("pt-PT", { dateStyle: "short", timeStyle: "short", timeZone: "Europe/Lisbon" });
 }
 
 /* ───────────── Login, convite, password ───────────── */
@@ -479,7 +515,7 @@ function AcceptInvite() {
         <form onSubmit={submit} class="space-y-4">
           <p class="text-sm text-center">Acesso ao backoffice para <b>{email}</b>.</p>
           <input type="email" value={email} autoComplete="username" readOnly hidden />
-          <label class="block"><span class="label">Nova password (mín. 10 caracteres)</span><input class="field" type="password" autoComplete="new-password" minLength={10} required value={pw} onInput={(e) => setPw((e.target as HTMLInputElement).value)} /></label>
+          <label class="block"><span class="label">Nova password (mín. 10 caracteres, letras e números ou símbolos)</span><input class="field" type="password" autoComplete="new-password" minLength={10} required value={pw} onInput={(e) => setPw((e.target as HTMLInputElement).value)} /></label>
           <label class="block"><span class="label">Repetir password</span><input class="field" type="password" autoComplete="new-password" minLength={10} required value={pw2} onInput={(e) => setPw2((e.target as HTMLInputElement).value)} /></label>
           {err && <p class="text-sm text-red-700" role="alert">{err}</p>}
           <button class="btn-primary w-full" disabled={busy}>{busy ? "A guardar…" : "Guardar e entrar"}</button>
@@ -505,7 +541,7 @@ function ChangePassword({ onClose, notify }: { onClose: () => void; notify: (m: 
       <form onSubmit={submit} onClick={(e) => e.stopPropagation()} class="card bg-white w-full max-w-sm space-y-4">
         <h2 class="font-playfair text-xl text-deep">Alterar password</h2>
         <label class="block"><span class="label">Password atual</span><input class="field" type="password" autoComplete="current-password" required value={cur} onInput={(e) => setCur((e.target as HTMLInputElement).value)} /></label>
-        <label class="block"><span class="label">Nova password (mín. 10 caracteres)</span><input class="field" type="password" autoComplete="new-password" minLength={10} required value={pw} onInput={(e) => setPw((e.target as HTMLInputElement).value)} /></label>
+        <label class="block"><span class="label">Nova password (mín. 10 caracteres, letras e números ou símbolos)</span><input class="field" type="password" autoComplete="new-password" minLength={10} required value={pw} onInput={(e) => setPw((e.target as HTMLInputElement).value)} /></label>
         <label class="block"><span class="label">Repetir nova password</span><input class="field" type="password" autoComplete="new-password" minLength={10} required value={pw2} onInput={(e) => setPw2((e.target as HTMLInputElement).value)} /></label>
         {err && <p class="text-sm text-red-700" role="alert">{err}</p>}
         <div class="flex justify-end gap-2"><button type="button" class="btn-outline" onClick={onClose}>Cancelar</button><button class="btn-primary">Guardar</button></div>

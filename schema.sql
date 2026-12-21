@@ -86,3 +86,13 @@ CREATE TABLE IF NOT EXISTS login_failures (
   at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_failures_key ON login_failures(key, at);
+CREATE TABLE IF NOT EXISTS access_log (
+  at TEXT NOT NULL DEFAULT (datetime('now')),
+  email TEXT,
+  ip TEXT,
+  country TEXT,
+  event TEXT NOT NULL,
+  userAgent TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_access_log_at ON access_log(at);
+CREATE INDEX IF NOT EXISTS idx_access_log_email ON access_log(email, event);
