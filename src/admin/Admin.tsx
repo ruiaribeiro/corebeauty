@@ -490,7 +490,8 @@ function Login() {
 }
 
 function AcceptInvite() {
-  const token = new URLSearchParams(location.search).get("t") || "";
+  // Lido uma só vez: depois tiramos o código da barra de endereço.
+  const [token] = useState(() => new URLSearchParams(location.search).get("t") || "");
   const [email, setEmail] = useState<string | null>(null);
   const [err, setErr] = useState("");
   const [pw, setPw] = useState("");
