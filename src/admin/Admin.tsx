@@ -1,22 +1,23 @@
 import { useEffect, useState } from "preact/hooks";
 import { api, CATEGORIES, DEFAULT_SETTINGS, formatDate, SETTINGS_SCHEMA, type Campaign, type Settings, type Treatment } from "../lib/data";
 
-type Tab = "treatments" | "campaigns" | "settings";
+type Tab = "treatments" | "campaigns" | "settings" | "users";
+type Me = { email: string; role: "admin" | "editor" };
 
 export default function Admin() {
-  const [me, setMe] = useState<{ email: string } | null>(null);
+  const [me, setMe] = useState<Me | null>(null);
   const [error, setError] = useState("");
   const [tab, setTab] = useState<Tab>(() => (location.hash.slice(1) as Tab) || "treatments");
   const [flash, setFlash] = useState("");
 
   useEffect(() => {
     document.title = "Backoffice — Core Beauty";
-    api<{ email: string }>("/api/admin/me").then(setMe).catch((e) => setError(e.message));
+    api<Me>("/api/admin/me").then(setMe).catch((e) => setError(e.message));
   }, []);
   useEffect(() => { location.hash = tab; }, [tab]);
   const notify = (m: string) => { setFlash(m); setTimeout(() => setFlash(""), 3500); };
 
-  if (error) return <div class="p-10 text-center space-y-4"><h1 class="text-2xl">Sem acesso ao backoffice</h1><p class="text-sm">{error}</p><a class="underline" href="/admin">Tentar novamente</a></div>;
+  if (error) return <div class="p-10 text-center space-y-4"><h1 class="text-2xl">Sem acesso ao backoffice</h1><p class="text-sm">{error}</p><p class="text-sm text-charcoal/70">Peça a um administrador para adicionar o seu email.</p><a class="underline" href="/cdn-cgi/access/logout">Entrar com outro email</a></div>;
   if (!me) return <p class="p-10 text-center">A carregar…</p>;
 
   return (
@@ -28,13 +29,13 @@ export default function Admin() {
             <span class="font-playfair text-xl text-deep">Backoffice</span>
           </div>
           <div class="flex items-center gap-4 text-sm">
-            <span class="text-charcoal/70">{me.email}</span>
+            <span class="text-charcoal/70">{me.email} · {me.role === "admin" ? "Administrador" : "Editor"}</span>
             <a href="/" target="_blank" class="underline">Ver site</a>
             <a href="/cdn-cgi/access/logout" class="btn-outline px-4 py-1.5 text-xs">Sair</a>
           </div>
         </div>
         <nav class="container flex gap-2 pb-3">
-          {([["treatments", "Tratamentos"], ["campaigns", "Campanhas"], ["settings", "Definições do site"]] as [Tab, string][]).map(([k, l]) => (
+          {([["treatments", "Tratamentos"], ["campaigns", "Campanhas"], ["settings", "Definições do site"], ...(me.role === "admin" ? [["users", "Utilizadores"]] : [])] as [Tab, string][]).map(([k, l]) => (
             <button key={k} onClick={() => setTab(k)} class={`px-4 py-2 rounded-full text-sm font-semibold ${tab === k ? "bg-deep text-white" : "text-deep hover:bg-sage/20"}`}>{l}</button>
           ))}
         </nav>
@@ -44,6 +45,7 @@ export default function Admin() {
         {tab === "treatments" && <Treatments notify={notify} />}
         {tab === "campaigns" && <Campaigns notify={notify} />}
         {tab === "settings" && <SettingsPage notify={notify} />}
+        {tab === "users" && me.role === "admin" && <Users me={me} notify={notify} />}
       </main>
     </div>
   );
@@ -318,5 +320,69 @@ function SettingsPage({ notify }: { notify: (m: string) => void }) {
       ))}
       <button type="submit" disabled={saving} class="btn-primary px-8 py-3">{saving ? "A guardar…" : "Guardar definições"}</button>
     </form>
+  );
+}
+
+/* ───────────── Utilizadores ───────────── */
+
+type AdminUserRow = { email: string; role: "admin" | "editor"; createdAt: string; createdBy: string | null };
+
+function Users({ me, notify }: { me: Me; notify: (m: string) => void }) {
+  const [rows, setRows] = useState<AdminUserRow[] | null>(null);
+  const [email, setEmail] = useState("");
+  const [role, setRole] = useState<"admin" | "editor">("editor");
+  const [err, setErr] = useState("");
+  const load = () => api<AdminUserRow[]>("/api/admin/users").then(setRows).catch((e) => setErr(e.message));
+  useEffect(() => { load(); }, []);
+
+  const add = async (e: Event) => {
+    e.preventDefault(); setErr("");
+    try {
+      await api("/api/admin/users", { method: "POST", body: JSON.stringify({ email, role }), headers: { "Content-Type": "application/json" } });
+      setEmail(""); setRole("editor"); notify("Utilizador adicionado"); load();
+    } catch (x) { setErr((x as Error).message); }
+  };
+  const changeRole = async (u: AdminUserRow, r: "admin" | "editor") => {
+    try { await api(`/api/admin/users/${encodeURIComponent(u.email)}`, { method: "PUT", body: JSON.stringify({ role: r }), headers: { "Content-Type": "application/json" } }); notify("Perfil atualizado"); load(); }
+    catch (x) { setErr((x as Error).message); }
+  };
+  const remove = async (u: AdminUserRow) => {
+    if (!confirm(`Remover o acesso de ${u.email}?`)) return;
+    try { await api(`/api/admin/users/${encodeURIComponent(u.email)}`, { method: "DELETE" }); notify("Acesso removido"); load(); }
+    catch (x) { setErr((x as Error).message); }
+  };
+
+  return (
+    <div class="space-y-6 max-w-3xl">
+      <div>
+        <h2 class="font-playfair text-2xl text-deep">Utilizadores</h2>
+        <p class="text-sm text-charcoal/70 mt-1">Quem estiver nesta lista entra em corebeauty.pt/admin com o seu email: recebe um código por email e não precisa de password. <b>Administrador</b> gere conteúdos e utilizadores; <b>Editor</b> gere tratamentos, campanhas e definições.</p>
+      </div>
+      <form onSubmit={add} class="card flex flex-wrap items-end gap-3">
+        <label class="flex-1 min-w-[220px]"><span class="label">Email</span><input class="field" type="email" required value={email} onInput={(e) => setEmail((e.target as HTMLInputElement).value)} placeholder="nome@exemplo.pt" /></label>
+        <label><span class="label">Perfil</span><select class="field" value={role} onChange={(e) => setRole((e.target as HTMLSelectElement).value as "admin" | "editor")}><option value="editor">Editor</option><option value="admin">Administrador</option></select></label>
+        <button class="btn-primary" type="submit">Adicionar</button>
+      </form>
+      {err && <p class="text-sm text-red-700" role="alert">{err}</p>}
+      {!rows ? <p>A carregar…</p> : (
+        <div class="card p-0 overflow-hidden">
+          <table class="w-full text-sm">
+            <thead class="bg-sage/15 text-left"><tr><th class="p-3">Email</th><th class="p-3">Perfil</th><th class="p-3 hidden sm:table-cell">Adicionado</th><th class="p-3"></th></tr></thead>
+            <tbody>
+              {rows.map((u) => (
+                <tr key={u.email} class="border-t border-sand/30">
+                  <td class="p-3">{u.email}{u.email === me.email && <span class="text-charcoal/50"> (você)</span>}</td>
+                  <td class="p-3">{u.email === me.email ? (u.role === "admin" ? "Administrador" : "Editor") : (
+                    <select class="field py-1" value={u.role} onChange={(e) => changeRole(u, (e.target as HTMLSelectElement).value as "admin" | "editor")}><option value="editor">Editor</option><option value="admin">Administrador</option></select>
+                  )}</td>
+                  <td class="p-3 hidden sm:table-cell text-charcoal/60">{formatDate(u.createdAt.slice(0, 10))}</td>
+                  <td class="p-3 text-right">{u.email !== me.email && <button class="text-red-700 underline" onClick={() => remove(u)}>Remover</button>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
   );
 }

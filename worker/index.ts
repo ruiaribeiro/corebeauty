@@ -112,9 +112,43 @@ async function publicApi(env: Env) {
   return json({ treatments: t.results, campaigns: c.results, settings }, 200, { "Cache-Control": "public, max-age=60" });
 }
 
-async function adminApi(req: Request, env: Env, path: string, user: { email: string }): Promise<Response> {
+type AdminUser = { email: string; role: "admin" | "editor" };
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+async function usersApi(req: Request, env: Env, path: string, user: AdminUser): Promise<Response | null> {
+  if (!path.startsWith("/api/admin/users")) return null;
+  if (user.role !== "admin") return fail("Só administradores podem gerir utilizadores", 403);
+  const m = req.method;
+  if (path === "/api/admin/users" && m === "GET")
+    return json((await env.DB.prepare("SELECT email,role,createdAt,createdBy FROM admin_users ORDER BY role, email").all()).results);
+  if (path === "/api/admin/users" && m === "POST") {
+    const b = await readJson(req);
+    const email = String(b.email || "").trim().toLowerCase();
+    const role = b.role === "admin" ? "admin" : "editor";
+    if (!EMAIL_RE.test(email) || email.length > 254) return fail("Email inválido");
+    await env.DB.prepare("INSERT INTO admin_users (email,role,createdBy) VALUES (?,?,?) ON CONFLICT(email) DO UPDATE SET role=excluded.role").bind(email, role, user.email).run();
+    return json({ ok: true }, 201);
+  }
+  const mm = path.match(/^\/api\/admin\/users\/(.+)$/);
+  if (mm && (m === "DELETE" || m === "PUT")) {
+    const email = decodeURIComponent(mm[1]).toLowerCase();
+    if (email === user.email) return fail("Não pode alterar ou remover o seu próprio acesso");
+    if (m === "PUT") {
+      const b = await readJson(req);
+      await env.DB.prepare("UPDATE admin_users SET role=? WHERE email=?").bind(b.role === "admin" ? "admin" : "editor", email).run();
+    } else {
+      await env.DB.prepare("DELETE FROM admin_users WHERE email=?").bind(email).run();
+    }
+    return json({ ok: true });
+  }
+  return fail("Não encontrado", 404);
+}
+
+async function adminApi(req: Request, env: Env, path: string, user: AdminUser): Promise<Response> {
   const m = req.method;
   if (path === "/api/admin/me") return json(user);
+  const u = await usersApi(req, env, path, user);
+  if (u) return u;
 
   // Treatments
   if (path === "/api/admin/treatments" && m === "GET")
@@ -205,7 +239,10 @@ export default {
           const origin = req.headers.get("Origin");
           if (origin && origin !== new URL(req.url).origin) return fail("Origem não permitida", 403);
         }
-        return await adminApi(req, env, pathname, user);
+        const email = user.email.trim().toLowerCase();
+        const row = email ? await env.DB.prepare("SELECT role FROM admin_users WHERE email=?").bind(email).first<{ role: string }>() : null;
+        if (!row) return json({ error: "Este email não tem acesso ao backoffice.", email, notAuthorized: true }, 403);
+        return await adminApi(req, env, pathname, { email, role: row.role === "admin" ? "admin" : "editor" });
       }
       if (pathname.startsWith("/api/")) return fail("Não encontrado", 404);
       return env.ASSETS.fetch(req);

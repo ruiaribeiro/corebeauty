@@ -64,3 +64,10 @@ INSERT INTO settings (key, value) VALUES
 ('booking_url', 'https://zappysoftware.com/m/corebeauty#find'),
 ('legal_name', ''),
 ('legal_nipc', '');
+CREATE TABLE IF NOT EXISTS admin_users (
+  email TEXT PRIMARY KEY,
+  role TEXT NOT NULL DEFAULT 'editor' CHECK (role IN ('admin','editor')),
+  createdAt TEXT NOT NULL DEFAULT (datetime('now')),
+  createdBy TEXT
+);
+INSERT OR IGNORE INTO admin_users (email, role, createdBy) VALUES ('ruiribeiro@liberal.pt', 'admin', 'setup');
