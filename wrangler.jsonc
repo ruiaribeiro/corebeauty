@@ -4,6 +4,7 @@
   "main": "worker/index.ts",
   "compatibility_date": "2026-12-01",
   "workers_dev": true,
+  "preview_urls": false,
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
@@ -16,10 +17,6 @@
   "kv_namespaces": [
     { "binding": "MEDIA", "id": "4069217214444c7e94c533203f8a5a2c" }
   ],
-  "vars": {
-    "ACCESS_TEAM_DOMAIN": "https://iniciativa.cloudflareaccess.com",
-    "ACCESS_AUD": "c3f6592fbca59068e3f59c56e985291f2c59ce723ec70dfef9f155e94df9baf1"
-  },
   "routes": [
     { "pattern": "corebeauty.pt", "custom_domain": true },
     { "pattern": "www.corebeauty.pt", "custom_domain": true }

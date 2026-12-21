@@ -4,8 +4,6 @@ interface Env {
   DB: D1Database;
   MEDIA: KVNamespace;
   ASSETS: Fetcher;
-  ACCESS_TEAM_DOMAIN: string; // e.g. https://iniciativa.cloudflareaccess.com
-  ACCESS_AUD: string; // Access application AUD tag
 }
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -21,6 +19,8 @@ const json = (data: unknown, status = 200, extra: Record<string, string> = {}) =
   });
 const fail = (msg: string, status = 400) => json({ error: msg }, status);
 
+type AdminUser = { email: string; role: "admin" | "editor" };
+
 const SETTING_KEYS = [
   "address_street", "address_city", "contact_phone", "contact_email",
   "schedule_weekdays", "schedule_saturday", "schedule_sunday",
@@ -28,43 +28,134 @@ const SETTING_KEYS = [
   "booking_url", "legal_name", "legal_nipc",
 ];
 
-/* ───────────── Cloudflare Access JWT verification ───────────── */
+/* ───────────── Autenticação própria (email + password, sessões em D1) ───────────── */
 
-let jwksCache: { at: number; keys: JsonWebKey[] } | null = null;
+const SESSION_COOKIE = "cb_session";
+const SESSION_HOURS = 12;
+const INVITE_DAYS = 7;
+const PBKDF2_ITER = 100_000;
+const MAX_FAILS = 5;
+const FAIL_WINDOW_MIN = 15;
 
-function b64urlToBytes(s: string): Uint8Array {
-  s = s.replace(/-/g, "+").replace(/_/g, "/");
-  const pad = s.length % 4 ? 4 - (s.length % 4) : 0;
-  const bin = atob(s + "=".repeat(pad));
-  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+const enc = new TextEncoder();
+const toHex = (b: ArrayBuffer | Uint8Array) => [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+const fromHex = (h: string) => Uint8Array.from(h.match(/.{2}/g)!.map((x) => parseInt(x, 16)));
+const randomToken = () => toHex(crypto.getRandomValues(new Uint8Array(32)));
+const sha256 = async (s: string) => toHex(await crypto.subtle.digest("SHA-256", enc.encode(s)));
+
+async function pbkdf2(password: string, salt: Uint8Array, iter: number) {
+  const key = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt: salt as BufferSource, iterations: iter }, key, 256));
+}
+async function hashPassword(password: string) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  return `pbkdf2$${PBKDF2_ITER}$${toHex(salt)}$${toHex(await pbkdf2(password, salt, PBKDF2_ITER))}`;
+}
+function timingSafeEqual(a: Uint8Array, b: Uint8Array) {
+  if (a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i];
+  return d === 0;
+}
+async function verifyPassword(password: string, stored: string | null) {
+  // Always do the work, so that unknown emails take as long as known ones.
+  const [, iter, salt, hash] = (stored || `pbkdf2$${PBKDF2_ITER}$${"00".repeat(16)}$${"00".repeat(32)}`).split("$");
+  const got = await pbkdf2(password, fromHex(salt), Number(iter));
+  return !!stored && timingSafeEqual(got, fromHex(hash));
+}
+function checkPasswordStrength(pw: unknown): string {
+  if (typeof pw !== "string" || pw.length < 10) throw new Error("A password tem de ter pelo menos 10 caracteres");
+  if (pw.length > 200) throw new Error("Password demasiado longa");
+  return pw;
 }
 
-async function verifyAccess(req: Request, env: Env): Promise<{ email: string } | null> {
-  const token = req.headers.get("Cf-Access-Jwt-Assertion");
-  if (!token || !env.ACCESS_AUD || !env.ACCESS_TEAM_DOMAIN) return null;
-  const [h, p, sig] = token.split(".");
-  if (!h || !p || !sig) return null;
-  const header = JSON.parse(new TextDecoder().decode(b64urlToBytes(h)));
-  const payload = JSON.parse(new TextDecoder().decode(b64urlToBytes(p)));
+function cookieHeader(token: string, maxAge: number) {
+  return `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
+}
+function readCookie(req: Request, name: string) {
+  const c = req.headers.get("Cookie") || "";
+  const m = c.match(new RegExp(`(?:^|;\\s*)${name}=([a-f0-9]{64})`));
+  return m ? m[1] : null;
+}
 
-  if (!jwksCache || Date.now() - jwksCache.at > 3600_000) {
-    const r = await fetch(`${env.ACCESS_TEAM_DOMAIN}/cdn-cgi/access/certs`);
-    if (!r.ok) return null;
-    jwksCache = { at: Date.now(), keys: ((await r.json()) as { keys: JsonWebKey[] }).keys };
+async function createSession(env: Env, email: string) {
+  const token = randomToken();
+  await env.DB.prepare("INSERT INTO admin_sessions (tokenHash,email,expiresAt) VALUES (?,?,datetime('now',?))")
+    .bind(await sha256(token), email, `+${SESSION_HOURS} hours`).run();
+  await env.DB.prepare("DELETE FROM admin_sessions WHERE expiresAt < datetime('now')").run();
+  return token;
+}
+
+async function currentUser(req: Request, env: Env): Promise<AdminUser | null> {
+  const token = readCookie(req, SESSION_COOKIE);
+  if (!token) return null;
+  const row = await env.DB.prepare(
+    "SELECT u.email, u.role FROM admin_sessions s JOIN admin_users u ON u.email = s.email WHERE s.tokenHash = ? AND s.expiresAt > datetime('now') AND u.passwordHash IS NOT NULL",
+  ).bind(await sha256(token)).first<{ email: string; role: string }>();
+  return row ? { email: row.email, role: row.role === "admin" ? "admin" : "editor" } : null;
+}
+
+async function tooManyFails(env: Env, key: string, max = MAX_FAILS) {
+  const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM login_failures WHERE key = ? AND at > datetime('now',?)")
+    .bind(key, `-${FAIL_WINDOW_MIN} minutes`).first<{ n: number }>();
+  return (r?.n || 0) >= max;
+}
+
+async function authApi(req: Request, env: Env, path: string): Promise<Response | null> {
+  if (!path.startsWith("/api/auth/")) return null;
+  const m = req.method;
+  const ip = req.headers.get("CF-Connecting-IP") || "?";
+
+  if (path === "/api/auth/login" && m === "POST") {
+    const b = await readJson(req);
+    const email = String(b.email || "").trim().toLowerCase().slice(0, 254);
+    const password = String(b.password || "").slice(0, 200);
+    const keyE = `e:${email}`, keyI = `i:${ip}`;
+    if ((await tooManyFails(env, keyE)) || (await tooManyFails(env, keyI, MAX_FAILS * 4)))
+      return fail(`Demasiadas tentativas falhadas. Tente novamente daqui a ${FAIL_WINDOW_MIN} minutos.`, 429);
+    const u = await env.DB.prepare("SELECT email, passwordHash FROM admin_users WHERE email = ?").bind(email).first<{ email: string; passwordHash: string | null }>();
+    if (!(await verifyPassword(password, u?.passwordHash ?? null))) {
+      await env.DB.batch([
+        env.DB.prepare("INSERT INTO login_failures (key) VALUES (?)").bind(keyE),
+        env.DB.prepare("INSERT INTO login_failures (key) VALUES (?)").bind(keyI),
+        env.DB.prepare("DELETE FROM login_failures WHERE at < datetime('now','-1 day')"),
+      ]);
+      return fail("Email ou password incorretos", 401);
+    }
+    await env.DB.prepare("DELETE FROM login_failures WHERE key = ?").bind(keyE).run();
+    const token = await createSession(env, u!.email);
+    return json({ ok: true }, 200, { "Set-Cookie": cookieHeader(token, SESSION_HOURS * 3600) });
   }
-  const jwk = jwksCache.keys.find((k) => (k as JsonWebKey & { kid?: string }).kid === header.kid);
-  if (!jwk || header.alg !== "RS256") return null;
-  const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
-  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64urlToBytes(sig) as BufferSource, new TextEncoder().encode(`${h}.${p}`));
-  if (!ok) return null;
 
-  const now = Math.floor(Date.now() / 1000);
-  const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-  if (!aud.includes(env.ACCESS_AUD)) return null;
-  if (payload.iss !== env.ACCESS_TEAM_DOMAIN) return null;
-  if (typeof payload.exp !== "number" || payload.exp < now) return null;
-  if (typeof payload.nbf === "number" && payload.nbf > now + 60) return null;
-  return { email: String(payload.email || "") };
+  if (path === "/api/auth/logout" && m === "POST") {
+    const token = readCookie(req, SESSION_COOKIE);
+    if (token) await env.DB.prepare("DELETE FROM admin_sessions WHERE tokenHash = ?").bind(await sha256(token)).run();
+    return json({ ok: true }, 200, { "Set-Cookie": cookieHeader("", 0) });
+  }
+
+  if (path === "/api/auth/invite" && m === "GET") {
+    const t = new URL(req.url).searchParams.get("t") || "";
+    if (!/^[a-f0-9]{64}$/.test(t)) return fail("Link inválido", 400);
+    const u = await env.DB.prepare("SELECT email FROM admin_users WHERE inviteTokenHash = ? AND inviteExpiresAt > datetime('now')").bind(await sha256(t)).first<{ email: string }>();
+    return u ? json({ email: u.email }) : fail("Este link expirou ou já foi usado. Peça um novo a um administrador.", 410);
+  }
+
+  if (path === "/api/auth/invite" && m === "POST") {
+    const b = await readJson(req);
+    const t = String(b.token || "");
+    if (!/^[a-f0-9]{64}$/.test(t)) return fail("Link inválido", 400);
+    const pw = checkPasswordStrength(b.password);
+    const u = await env.DB.prepare("SELECT email FROM admin_users WHERE inviteTokenHash = ? AND inviteExpiresAt > datetime('now')").bind(await sha256(t)).first<{ email: string }>();
+    if (!u) return fail("Este link expirou ou já foi usado. Peça um novo a um administrador.", 410);
+    await env.DB.batch([
+      env.DB.prepare("UPDATE admin_users SET passwordHash = ?, inviteTokenHash = NULL, inviteExpiresAt = NULL WHERE email = ?").bind(await hashPassword(pw), u.email),
+      env.DB.prepare("DELETE FROM admin_sessions WHERE email = ?").bind(u.email),
+    ]);
+    const token = await createSession(env, u.email);
+    return json({ ok: true }, 200, { "Set-Cookie": cookieHeader(token, SESSION_HOURS * 3600) });
+  }
+
+  return fail("Não encontrado", 404);
 }
 
 /* ───────────── Helpers ───────────── */
@@ -112,7 +203,6 @@ async function publicApi(env: Env) {
   return json({ treatments: t.results, campaigns: c.results, settings }, 200, { "Cache-Control": "public, max-age=60" });
 }
 
-type AdminUser = { email: string; role: "admin" | "editor" };
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 async function usersApi(req: Request, env: Env, path: string, user: AdminUser): Promise<Response | null> {
@@ -120,14 +210,27 @@ async function usersApi(req: Request, env: Env, path: string, user: AdminUser): 
   if (user.role !== "admin") return fail("Só administradores podem gerir utilizadores", 403);
   const m = req.method;
   if (path === "/api/admin/users" && m === "GET")
-    return json((await env.DB.prepare("SELECT email,role,createdAt,createdBy FROM admin_users ORDER BY role, email").all()).results);
+    return json((await env.DB.prepare("SELECT email,role,createdAt,createdBy, passwordHash IS NOT NULL AS active, inviteExpiresAt FROM admin_users ORDER BY role, email").all()).results);
   if (path === "/api/admin/users" && m === "POST") {
     const b = await readJson(req);
     const email = String(b.email || "").trim().toLowerCase();
     const role = b.role === "admin" ? "admin" : "editor";
     if (!EMAIL_RE.test(email) || email.length > 254) return fail("Email inválido");
-    await env.DB.prepare("INSERT INTO admin_users (email,role,createdBy) VALUES (?,?,?) ON CONFLICT(email) DO UPDATE SET role=excluded.role").bind(email, role, user.email).run();
-    return json({ ok: true }, 201);
+    const exists = await env.DB.prepare("SELECT 1 FROM admin_users WHERE email=?").bind(email).first();
+    if (exists) return fail("Este email já está na lista");
+    const t = randomToken();
+    await env.DB.prepare("INSERT INTO admin_users (email,role,createdBy,inviteTokenHash,inviteExpiresAt) VALUES (?,?,?,?,datetime('now',?))")
+      .bind(email, role, user.email, await sha256(t), `+${INVITE_DAYS} days`).run();
+    return json({ ok: true, inviteUrl: `${new URL(req.url).origin}/admin/convite?t=${t}` }, 201);
+  }
+  const inv = path.match(/^\/api\/admin\/users\/(.+)\/invite$/);
+  if (inv && m === "POST") {
+    const email = decodeURIComponent(inv[1]).toLowerCase();
+    if (email === user.email) return fail("Use \"Alterar password\" para mudar a sua própria password");
+    const t = randomToken();
+    const r = await env.DB.prepare("UPDATE admin_users SET inviteTokenHash=?, inviteExpiresAt=datetime('now',?) WHERE email=?").bind(await sha256(t), `+${INVITE_DAYS} days`, email).run();
+    if (!r.meta.changes) return fail("Utilizador não encontrado", 404);
+    return json({ ok: true, inviteUrl: `${new URL(req.url).origin}/admin/convite?t=${t}` });
   }
   const mm = path.match(/^\/api\/admin\/users\/(.+)$/);
   if (mm && (m === "DELETE" || m === "PUT")) {
@@ -137,7 +240,10 @@ async function usersApi(req: Request, env: Env, path: string, user: AdminUser): 
       const b = await readJson(req);
       await env.DB.prepare("UPDATE admin_users SET role=? WHERE email=?").bind(b.role === "admin" ? "admin" : "editor", email).run();
     } else {
-      await env.DB.prepare("DELETE FROM admin_users WHERE email=?").bind(email).run();
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM admin_sessions WHERE email=?").bind(email),
+        env.DB.prepare("DELETE FROM admin_users WHERE email=?").bind(email),
+      ]);
     }
     return json({ ok: true });
   }
@@ -147,6 +253,18 @@ async function usersApi(req: Request, env: Env, path: string, user: AdminUser): 
 async function adminApi(req: Request, env: Env, path: string, user: AdminUser): Promise<Response> {
   const m = req.method;
   if (path === "/api/admin/me") return json(user);
+  if (path === "/api/admin/password" && m === "POST") {
+    const b = await readJson(req);
+    const row = await env.DB.prepare("SELECT passwordHash FROM admin_users WHERE email=?").bind(user.email).first<{ passwordHash: string }>();
+    if (!(await verifyPassword(String(b.current || ""), row?.passwordHash ?? null))) return fail("A password atual está incorreta", 403);
+    const pw = checkPasswordStrength(b.password);
+    const token = readCookie(req, SESSION_COOKIE)!;
+    await env.DB.batch([
+      env.DB.prepare("UPDATE admin_users SET passwordHash=? WHERE email=?").bind(await hashPassword(pw), user.email),
+      env.DB.prepare("DELETE FROM admin_sessions WHERE email=? AND tokenHash<>?").bind(user.email, await sha256(token)),
+    ]);
+    return json({ ok: true });
+  }
   const u = await usersApi(req, env, path, user);
   if (u) return u;
 
@@ -232,17 +350,16 @@ export default {
     try {
       if (pathname === "/api/public" && req.method === "GET") return await publicApi(env);
       if (pathname.startsWith("/media/")) return await media(env, pathname.slice(7));
-      if (pathname.startsWith("/api/admin/")) {
-        const user = await verifyAccess(req, env);
-        if (!user) return fail("Sessão inválida. Entre novamente em /admin.", 401);
+      if (pathname.startsWith("/api/auth/") || pathname.startsWith("/api/admin/")) {
         if (req.method !== "GET") {
           const origin = req.headers.get("Origin");
-          if (origin && origin !== new URL(req.url).origin) return fail("Origem não permitida", 403);
+          if (origin !== new URL(req.url).origin) return fail("Origem não permitida", 403);
         }
-        const email = user.email.trim().toLowerCase();
-        const row = email ? await env.DB.prepare("SELECT role FROM admin_users WHERE email=?").bind(email).first<{ role: string }>() : null;
-        if (!row) return json({ error: "Este email não tem acesso ao backoffice.", email, notAuthorized: true }, 403);
-        return await adminApi(req, env, pathname, { email, role: row.role === "admin" ? "admin" : "editor" });
+        const a = await authApi(req, env, pathname);
+        if (a) return a;
+        const user = await currentUser(req, env);
+        if (!user) return fail("Sessão terminada. Entre novamente.", 401);
+        return await adminApi(req, env, pathname, user);
       }
       if (pathname.startsWith("/api/")) return fail("Não encontrado", 404);
       return env.ASSETS.fetch(req);

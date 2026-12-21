@@ -68,6 +68,21 @@ CREATE TABLE IF NOT EXISTS admin_users (
   email TEXT PRIMARY KEY,
   role TEXT NOT NULL DEFAULT 'editor' CHECK (role IN ('admin','editor')),
   createdAt TEXT NOT NULL DEFAULT (datetime('now')),
-  createdBy TEXT
+  createdBy TEXT,
+  passwordHash TEXT,
+  inviteTokenHash TEXT,
+  inviteExpiresAt TEXT
 );
 INSERT OR IGNORE INTO admin_users (email, role, createdBy) VALUES ('ruiribeiro@liberal.pt', 'admin', 'setup');
+CREATE TABLE IF NOT EXISTS admin_sessions (
+  tokenHash TEXT PRIMARY KEY,
+  email TEXT NOT NULL,
+  createdAt TEXT NOT NULL DEFAULT (datetime('now')),
+  expiresAt TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_email ON admin_sessions(email);
+CREATE TABLE IF NOT EXISTS login_failures (
+  key TEXT NOT NULL,
+  at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_failures_key ON login_failures(key, at);

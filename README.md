@@ -9,4 +9,4 @@ Site público e backoffice (tratamentos, campanhas, definições) da Core Beauty
 
 Cada commit no ramo `main` é publicado automaticamente pelo Cloudflare Workers Builds.
 
-O backoffice (`/admin`) está protegido pelo Cloudflare Access; a API valida o token do Access em cada pedido.
+O backoffice (`/admin`) tem login próprio (email + password, PBKDF2) com sessões em D1. Os administradores convidam utilizadores no separador Utilizadores, que gera um link de convite válido 7 dias.

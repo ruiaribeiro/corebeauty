@@ -5,19 +5,27 @@ type Tab = "treatments" | "campaigns" | "settings" | "users";
 type Me = { email: string; role: "admin" | "editor" };
 
 export default function Admin() {
+  if (location.pathname.startsWith("/admin/convite")) return <AcceptInvite />;
+  return <AdminApp />;
+}
+
+function AdminApp() {
   const [me, setMe] = useState<Me | null>(null);
   const [error, setError] = useState("");
+  const [needLogin, setNeedLogin] = useState(false);
+  const [pwOpen, setPwOpen] = useState(false);
   const [tab, setTab] = useState<Tab>(() => (location.hash.slice(1) as Tab) || "treatments");
   const [flash, setFlash] = useState("");
 
   useEffect(() => {
     document.title = "Backoffice — Core Beauty";
-    api<Me>("/api/admin/me").then(setMe).catch((e) => setError(e.message));
+    api<Me>("/api/admin/me").then(setMe).catch((e) => (String(e.message).startsWith("Sessão") ? setNeedLogin(true) : setError(e.message)));
   }, []);
   useEffect(() => { location.hash = tab; }, [tab]);
   const notify = (m: string) => { setFlash(m); setTimeout(() => setFlash(""), 3500); };
 
-  if (error) return <div class="p-10 text-center space-y-4"><h1 class="text-2xl">Sem acesso ao backoffice</h1><p class="text-sm">{error}</p><p class="text-sm text-charcoal/70">Peça a um administrador para adicionar o seu email.</p><a class="underline" href="/cdn-cgi/access/logout">Entrar com outro email</a></div>;
+  if (needLogin) return <Login />;
+  if (error) return <div class="p-10 text-center space-y-4"><h1 class="text-2xl">Erro no backoffice</h1><p class="text-sm">{error}</p><a class="underline" href="/admin">Tentar novamente</a></div>;
   if (!me) return <p class="p-10 text-center">A carregar…</p>;
 
   return (
@@ -31,7 +39,8 @@ export default function Admin() {
           <div class="flex items-center gap-4 text-sm">
             <span class="text-charcoal/70">{me.email} · {me.role === "admin" ? "Administrador" : "Editor"}</span>
             <a href="/" target="_blank" class="underline">Ver site</a>
-            <a href="/cdn-cgi/access/logout" class="btn-outline px-4 py-1.5 text-xs">Sair</a>
+            <button onClick={() => setPwOpen(true)} class="underline">Alterar password</button>
+            <button onClick={logout} class="btn-outline px-4 py-1.5 text-xs">Sair</button>
           </div>
         </div>
         <nav class="container flex gap-2 pb-3">
@@ -40,6 +49,7 @@ export default function Admin() {
           ))}
         </nav>
       </header>
+      {pwOpen && <ChangePassword onClose={() => setPwOpen(false)} notify={notify} />}
       {flash && <div class="fixed bottom-6 right-6 bg-deep text-white px-5 py-3 rounded-xl shadow-lg text-sm z-50" role="status">{flash}</div>}
       <main class="container py-8">
         {tab === "treatments" && <Treatments notify={notify} />}
@@ -325,25 +335,31 @@ function SettingsPage({ notify }: { notify: (m: string) => void }) {
 
 /* ───────────── Utilizadores ───────────── */
 
-type AdminUserRow = { email: string; role: "admin" | "editor"; createdAt: string; createdBy: string | null };
+type AdminUserRow = { email: string; role: "admin" | "editor"; createdAt: string; createdBy: string | null; active: number; inviteExpiresAt: string | null };
 
 function Users({ me, notify }: { me: Me; notify: (m: string) => void }) {
   const [rows, setRows] = useState<AdminUserRow[] | null>(null);
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<"admin" | "editor">("editor");
   const [err, setErr] = useState("");
+  const [invite, setInvite] = useState<{ email: string; url: string } | null>(null);
   const load = () => api<AdminUserRow[]>("/api/admin/users").then(setRows).catch((e) => setErr(e.message));
   useEffect(() => { load(); }, []);
 
   const add = async (e: Event) => {
     e.preventDefault(); setErr("");
     try {
-      await api("/api/admin/users", { method: "POST", body: JSON.stringify({ email, role }), headers: { "Content-Type": "application/json" } });
+      const r = await api<{ inviteUrl: string }>("/api/admin/users", { method: "POST", body: JSON.stringify({ email, role }) });
+      setInvite({ email: email.trim().toLowerCase(), url: r.inviteUrl });
       setEmail(""); setRole("editor"); notify("Utilizador adicionado"); load();
     } catch (x) { setErr((x as Error).message); }
   };
   const changeRole = async (u: AdminUserRow, r: "admin" | "editor") => {
     try { await api(`/api/admin/users/${encodeURIComponent(u.email)}`, { method: "PUT", body: JSON.stringify({ role: r }), headers: { "Content-Type": "application/json" } }); notify("Perfil atualizado"); load(); }
+    catch (x) { setErr((x as Error).message); }
+  };
+  const newLink = async (u: AdminUserRow) => {
+    try { const r = await api<{ inviteUrl: string }>(`/api/admin/users/${encodeURIComponent(u.email)}/invite`, { method: "POST" }); setInvite({ email: u.email, url: r.inviteUrl }); load(); }
     catch (x) { setErr((x as Error).message); }
   };
   const remove = async (u: AdminUserRow) => {
@@ -356,7 +372,7 @@ function Users({ me, notify }: { me: Me; notify: (m: string) => void }) {
     <div class="space-y-6 max-w-3xl">
       <div>
         <h2 class="font-playfair text-2xl text-deep">Utilizadores</h2>
-        <p class="text-sm text-charcoal/70 mt-1">Quem estiver nesta lista entra em corebeauty.pt/admin com o seu email: recebe um código por email e não precisa de password. <b>Administrador</b> gere conteúdos e utilizadores; <b>Editor</b> gere tratamentos, campanhas e definições.</p>
+        <p class="text-sm text-charcoal/70 mt-1">Ao adicionar um email, recebe um link de convite (válido 7 dias) para enviar à pessoa por WhatsApp ou email. Com esse link, ela define a sua password e passa a entrar em corebeauty.pt/admin. Se alguém se esquecer da password, use "Novo link". <b>Administrador</b> gere conteúdos e utilizadores; <b>Editor</b> gere tratamentos, campanhas e definições.</p>
       </div>
       <form onSubmit={add} class="card flex flex-wrap items-end gap-3">
         <label class="flex-1 min-w-[220px]"><span class="label">Email</span><input class="field" type="email" required value={email} onInput={(e) => setEmail((e.target as HTMLInputElement).value)} placeholder="nome@exemplo.pt" /></label>
@@ -364,10 +380,18 @@ function Users({ me, notify }: { me: Me; notify: (m: string) => void }) {
         <button class="btn-primary" type="submit">Adicionar</button>
       </form>
       {err && <p class="text-sm text-red-700" role="alert">{err}</p>}
+      {invite && (
+        <div class="card border-2 border-gold/60 space-y-2" role="status">
+          <p class="text-sm">Link de convite para <b>{invite.email}</b>. Envie-o à pessoa; só funciona uma vez e expira em 7 dias.</p>
+          <div class="flex gap-2"><input class="field flex-1 text-xs" readOnly value={invite.url} onFocus={(e) => (e.target as HTMLInputElement).select()} />
+            <button class="btn-primary text-xs" onClick={() => navigator.clipboard.writeText(invite.url).then(() => notify("Link copiado"))}>Copiar</button></div>
+          <button class="text-xs underline" onClick={() => setInvite(null)}>Fechar</button>
+        </div>
+      )}
       {!rows ? <p>A carregar…</p> : (
         <div class="card p-0 overflow-hidden">
           <table class="w-full text-sm">
-            <thead class="bg-sage/15 text-left"><tr><th class="p-3">Email</th><th class="p-3">Perfil</th><th class="p-3 hidden sm:table-cell">Adicionado</th><th class="p-3"></th></tr></thead>
+            <thead class="bg-sage/15 text-left"><tr><th class="p-3">Email</th><th class="p-3">Perfil</th><th class="p-3 hidden sm:table-cell">Estado</th><th class="p-3"></th></tr></thead>
             <tbody>
               {rows.map((u) => (
                 <tr key={u.email} class="border-t border-sand/30">
@@ -375,14 +399,117 @@ function Users({ me, notify }: { me: Me; notify: (m: string) => void }) {
                   <td class="p-3">{u.email === me.email ? (u.role === "admin" ? "Administrador" : "Editor") : (
                     <select class="field py-1" value={u.role} onChange={(e) => changeRole(u, (e.target as HTMLSelectElement).value as "admin" | "editor")}><option value="editor">Editor</option><option value="admin">Administrador</option></select>
                   )}</td>
-                  <td class="p-3 hidden sm:table-cell text-charcoal/60">{formatDate(u.createdAt.slice(0, 10))}</td>
-                  <td class="p-3 text-right">{u.email !== me.email && <button class="text-red-700 underline" onClick={() => remove(u)}>Remover</button>}</td>
+                  <td class="p-3 hidden sm:table-cell text-charcoal/60">{u.active ? "Ativo" : u.inviteExpiresAt ? "Convite pendente" : "Sem password"}</td>
+                  <td class="p-3 text-right whitespace-nowrap space-x-3">{u.email !== me.email && <><button class="underline" onClick={() => newLink(u)}>Novo link</button><button class="text-red-700 underline" onClick={() => remove(u)}>Remover</button></>}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
+    </div>
+  );
+}
+
+/* ───────────── Login, convite, password ───────────── */
+
+async function logout() {
+  try { await api("/api/auth/logout", { method: "POST" }); } catch {}
+  location.href = "/admin";
+}
+
+function AuthShell({ title, children }: { title: string; children: preact.ComponentChildren }) {
+  useEffect(() => { document.title = `${title} — Core Beauty`; }, [title]);
+  return (
+    <div class="min-h-screen bg-pearl flex items-center justify-center p-6">
+      <div class="card w-full max-w-sm space-y-5">
+        <div class="text-center space-y-3"><img src="/logo.webp" alt="Core Beauty" class="h-14 mx-auto" /><h1 class="font-playfair text-2xl text-deep">{title}</h1></div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function Login() {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState(false);
+  const submit = async (e: Event) => {
+    e.preventDefault(); setErr(""); setBusy(true);
+    try { await api("/api/auth/login", { method: "POST", body: JSON.stringify({ email, password }) }); location.reload(); }
+    catch (x) { setErr((x as Error).message); setBusy(false); }
+  };
+  return (
+    <AuthShell title="Backoffice">
+      <form onSubmit={submit} class="space-y-4">
+        <label class="block"><span class="label">Email</span><input class="field" type="email" autoComplete="username" required value={email} onInput={(e) => setEmail((e.target as HTMLInputElement).value)} /></label>
+        <label class="block"><span class="label">Password</span><input class="field" type="password" autoComplete="current-password" required value={password} onInput={(e) => setPassword((e.target as HTMLInputElement).value)} /></label>
+        {err && <p class="text-sm text-red-700" role="alert">{err}</p>}
+        <button class="btn-primary w-full" disabled={busy}>{busy ? "A entrar…" : "Entrar"}</button>
+        <p class="text-xs text-charcoal/60 text-center">Esqueceu-se da password? Peça um novo link a um administrador.</p>
+      </form>
+    </AuthShell>
+  );
+}
+
+function AcceptInvite() {
+  const token = new URLSearchParams(location.search).get("t") || "";
+  const [email, setEmail] = useState<string | null>(null);
+  const [err, setErr] = useState("");
+  const [pw, setPw] = useState("");
+  const [pw2, setPw2] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api<{ email: string }>(`/api/auth/invite?t=${encodeURIComponent(token)}`).then((r) => setEmail(r.email)).catch((e) => setErr(e.message));
+    history.replaceState(null, "", "/admin/convite"); // tira o código da barra de endereço
+  }, []);
+  const submit = async (e: Event) => {
+    e.preventDefault(); setErr("");
+    if (pw !== pw2) return setErr("As passwords não coincidem");
+    setBusy(true);
+    try { await api("/api/auth/invite", { method: "POST", body: JSON.stringify({ token, password: pw }) }); location.href = "/admin"; }
+    catch (x) { setErr((x as Error).message); setBusy(false); }
+  };
+  return (
+    <AuthShell title="Definir password">
+      {!email && !err && <p class="text-center text-sm">A verificar o convite…</p>}
+      {!email && err && <><p class="text-sm text-red-700 text-center" role="alert">{err}</p><a class="block text-center underline text-sm" href="/admin">Ir para o login</a></>}
+      {email && (
+        <form onSubmit={submit} class="space-y-4">
+          <p class="text-sm text-center">Acesso ao backoffice para <b>{email}</b>.</p>
+          <input type="email" value={email} autoComplete="username" readOnly hidden />
+          <label class="block"><span class="label">Nova password (mín. 10 caracteres)</span><input class="field" type="password" autoComplete="new-password" minLength={10} required value={pw} onInput={(e) => setPw((e.target as HTMLInputElement).value)} /></label>
+          <label class="block"><span class="label">Repetir password</span><input class="field" type="password" autoComplete="new-password" minLength={10} required value={pw2} onInput={(e) => setPw2((e.target as HTMLInputElement).value)} /></label>
+          {err && <p class="text-sm text-red-700" role="alert">{err}</p>}
+          <button class="btn-primary w-full" disabled={busy}>{busy ? "A guardar…" : "Guardar e entrar"}</button>
+        </form>
+      )}
+    </AuthShell>
+  );
+}
+
+function ChangePassword({ onClose, notify }: { onClose: () => void; notify: (m: string) => void }) {
+  const [cur, setCur] = useState("");
+  const [pw, setPw] = useState("");
+  const [pw2, setPw2] = useState("");
+  const [err, setErr] = useState("");
+  const submit = async (e: Event) => {
+    e.preventDefault(); setErr("");
+    if (pw !== pw2) return setErr("As passwords não coincidem");
+    try { await api("/api/admin/password", { method: "POST", body: JSON.stringify({ current: cur, password: pw }) }); notify("Password alterada"); onClose(); }
+    catch (x) { setErr((x as Error).message); }
+  };
+  return (
+    <div class="fixed inset-0 bg-black/40 z-40 flex items-center justify-center p-4" onClick={onClose}>
+      <form onSubmit={submit} onClick={(e) => e.stopPropagation()} class="card bg-white w-full max-w-sm space-y-4">
+        <h2 class="font-playfair text-xl text-deep">Alterar password</h2>
+        <label class="block"><span class="label">Password atual</span><input class="field" type="password" autoComplete="current-password" required value={cur} onInput={(e) => setCur((e.target as HTMLInputElement).value)} /></label>
+        <label class="block"><span class="label">Nova password (mín. 10 caracteres)</span><input class="field" type="password" autoComplete="new-password" minLength={10} required value={pw} onInput={(e) => setPw((e.target as HTMLInputElement).value)} /></label>
+        <label class="block"><span class="label">Repetir nova password</span><input class="field" type="password" autoComplete="new-password" minLength={10} required value={pw2} onInput={(e) => setPw2((e.target as HTMLInputElement).value)} /></label>
+        {err && <p class="text-sm text-red-700" role="alert">{err}</p>}
+        <div class="flex justify-end gap-2"><button type="button" class="btn-outline" onClick={onClose}>Cancelar</button><button class="btn-primary">Guardar</button></div>
+      </form>
     </div>
   );
 }
